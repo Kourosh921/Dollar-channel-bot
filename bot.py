@@ -7,72 +7,67 @@ import jdatetime
 from bs4 import BeautifulSoup
 from decimal import Decimal
 from datetime import datetime
+from zoneinfo import ZoneInfo
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 
+# Telegram settings
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 CHANNEL_ID = os.getenv("CHANNEL_ID", "@dollariran5")
 
+
+# ArzNab sources
 ASSETS = {
     "💵 دلار آزاد": {
         "url": "https://arznab.com/currency/usd",
         "unit": "تومان",
-        "marker": "قیمت",
     },
     "🟡 طلای ۱۸ عیار": {
         "url": "https://arznab.com/gold/ir-gold-18k",
         "unit": "تومان",
-        "marker": "قیمت",
     },
     "🪙 سکه امامی": {
         "url": "https://arznab.com/gold/ir-coin-emami",
         "unit": "تومان",
-        "marker": "قیمت",
     },
     "💶 یورو": {
         "url": "https://arznab.com/currency/eur",
         "unit": "تومان",
-        "marker": "قیمت",
     },
     "🌍 انس طلا": {
         "url": "https://arznab.com/gold/xauusd",
         "unit": "دلار",
-        "marker": "قیمت به دلار",
     },
     "₿ بیت‌کوین": {
         "url": "https://arznab.com/crypto/btc",
         "unit": "دلار",
-        "marker": "قیمت به دلار",
     },
     "₮ تتر": {
         "url": "https://arznab.com/currency/usdt-irt",
         "unit": "تومان",
-        "marker": "قیمت",
     },
     "🇦🇪 درهم امارات": {
         "url": "https://arznab.com/currency/aed",
         "unit": "تومان",
-        "marker": "قیمت",
     },
     "🇹🇷 لیر ترکیه": {
         "url": "https://arznab.com/currency/try",
         "unit": "تومان",
-        "marker": "قیمت",
     },
     "🇨🇳 یوآن چین": {
         "url": "https://arznab.com/currency/cny",
         "unit": "تومان",
-        "marker": "قیمت",
     },
 }
 
-session = requests.Session()
-session.headers.update({
+
+HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 Chrome/120.0 Safari/537.36"
-    )
-})
+        "AppleWebKit/537.36 Chrome/131.0 Safari/537.36"
+    ),
+    "Accept-Language": "fa-IR,fa;q=0.9,en;q=0.8",
+}
 
 
 def normalize_digits(value):
@@ -88,18 +83,36 @@ def normalize_digits(value):
     return value
 
 
-def extract_number(line):
-    pattern = (
-        r"([0-9۰-۹٠-٩][0-9۰-۹٠-٩٬,٫.]*)"
-        r"\s*(تومان|دلار)"
-    )
+def clean_text(value):
+    value = normalize_digits(value)
 
-    match = re.search(pattern, line)
+    # Remove invisible direction characters
+    for char in ("\u200e", "\u200f", "\u2066",
+                 "\u2067", "\u2068", "\u2069"):
+        value = value.replace(char, "")
+
+    return value.strip()
+
+
+def parse_price(line, expected_unit):
+    line = clean_text(line)
+
+    match = re.search(
+        r"([0-9][0-9٬,٫.]*)\s*(تومان|دلار)",
+        line
+    )
 
     if not match:
         return None
 
-    number = normalize_digits(match.group(1))
+    found_unit = match.group(2)
+
+    if found_unit != expected_unit:
+        return None
+
+    number = match.group(1)
+
+    # Persian/Arabic thousands and decimal separators
     number = number.replace("٬", "").replace(",", "")
     number = number.replace("٫", ".")
 
@@ -109,9 +122,34 @@ def extract_number(line):
         return None
 
 
-def extract_change(lines, start_index):
+def find_price(lines, expected_unit):
+    for index, line in enumerate(lines):
+        label = clean_text(line)
+
+        # Only accept the main price headings
+        valid_label = (
+            label == "قیمت"
+            or label.startswith("قیمت ·")
+            or label == "قیمت به دلار"
+            or label == "قیمت به تومان"
+        )
+
+        if not valid_label:
+            continue
+
+        # The price is normally on the next line
+        for next_index in range(index + 1, min(index + 5, len(lines))):
+            price = parse_price(lines[next_index], expected_unit)
+
+            if price is not None:
+                return price, next_index
+
+    return None, None
+
+
+def find_change(lines, start_index):
     for line in lines[start_index:start_index + 4]:
-        line = normalize_digits(line)
+        line = clean_text(line)
 
         match = re.search(
             r"([+\-−]?\s*\d+(?:[.,٫]\d+)?)\s*[%٪]",
@@ -125,38 +163,47 @@ def extract_change(lines, start_index):
 
 
 def get_asset_price(name, config):
-    response = session.get(config["url"], timeout=25)
+    response = requests.get(
+        config["url"],
+        headers=HEADERS,
+        timeout=30
+    )
+
     response.raise_for_status()
 
     soup = BeautifulSoup(response.text, "html.parser")
+
     lines = [
-        line.strip()
+        clean_text(line)
         for line in soup.get_text("\n", strip=True).splitlines()
-        if line.strip()
+        if clean_text(line)
     ]
 
-    marker = config["marker"]
+    page_text = " ".join(lines)
 
-    for index, line in enumerate(lines):
-        normalized_line = line.replace("·", "").strip()
-        normalized_marker = marker.replace("·", "").strip()
+    stale = (
+        "ارتباط با منبع قیمت برقرار نیست" in page_text
+    )
 
-        if normalized_line != normalized_marker:
-            continue
+    price, price_index = find_price(
+        lines,
+        config["unit"]
+    )
 
-        for next_index in range(index + 1, min(index + 5, len(lines))):
-            price = extract_number(lines[next_index])
+    if price is None:
+        raise ValueError(
+            f"قیمت اصلی پیدا نشد. "
+            f"عنوان صفحه: {soup.title.get_text(strip=True) if soup.title else 'نامشخص'}"
+        )
 
-            if price is not None:
-                change = extract_change(lines, next_index + 1)
+    change = find_change(lines, price_index + 1)
 
-                return {
-                    "price": price,
-                    "change": change,
-                    "unit": config["unit"],
-                }
-
-    raise ValueError(f"قیمت {name} در صفحه پیدا نشد")
+    return {
+        "price": price,
+        "change": change,
+        "unit": config["unit"],
+        "stale": stale,
+    }
 
 
 def format_price(value):
@@ -171,7 +218,11 @@ def get_all_prices():
 
     with ThreadPoolExecutor(max_workers=5) as executor:
         tasks = {
-            executor.submit(get_asset_price, name, config): name
+            executor.submit(
+                get_asset_price,
+                name,
+                config
+            ): name
             for name, config in ASSETS.items()
         }
 
@@ -180,21 +231,33 @@ def get_all_prices():
 
             try:
                 results[name] = future.result()
-                print(f"OK: {name}")
+                print(f"SUCCESS: {name}")
+
             except Exception as error:
                 results[name] = None
-                print(f"ERROR: {name} - {error}")
+                print(f"ERROR: {name}: {error}")
 
     return results
 
 
 def build_message(prices):
-    now = jdatetime.datetime.now().strftime("%Y/%m/%d - %H:%M")
+    now = datetime.now(
+        ZoneInfo("Asia/Tehran")
+    )
+
+    jalali_now = jdatetime.datetime.fromgregorian(
+        datetime=now
+    )
+
+    date_text = jalali_now.strftime("%Y/%m/%d")
+    time_text = jalali_now.strftime("%H:%M")
 
     lines = [
         "📊 نبض دلار",
         "━━━━━━━━━━━━━━━━",
     ]
+
+    has_stale_price = False
 
     for name in ASSETS:
         item = prices.get(name)
@@ -213,12 +276,23 @@ def build_message(prices):
 
         lines.append(line)
 
+        if item["stale"]:
+            has_stale_price = True
+
     lines.extend([
         "━━━━━━━━━━━━━━━━",
-        f"🕒 {now}",
+        f"📅 {date_text}",
+        f"🕒 ساعت {time_text}",
         "📡 منبع قیمت: ArzNab",
-        "📢 @dollariran5",
     ])
+
+    if has_stale_price:
+        lines.append(
+            "⚠️ توجه: ArzNab اعلام کرده ارتباط با منبع قیمت قطع است؛ "
+            "ممکن است بعضی نرخ‌ها آخرین قیمت ثبت‌شده باشند."
+        )
+
+    lines.append("📢 @dollariran5")
 
     return "\n".join(lines)
 
@@ -233,7 +307,7 @@ def send_message(message):
             "text": message,
             "disable_web_page_preview": True,
         },
-        timeout=25,
+        timeout=30
     )
 
     response.raise_for_status()
@@ -241,19 +315,33 @@ def send_message(message):
     result = response.json()
 
     if not result.get("ok"):
-        raise RuntimeError(result)
+        raise RuntimeError(
+            f"Telegram API error: {result}"
+        )
 
 
 def main():
+    print("Starting Nabz Dollar Bot...")
+
     prices = get_all_prices()
 
-    if not any(value is not None for value in prices.values()):
-        raise RuntimeError("هیچ قیمتی دریافت نشد؛ پیام ارسال نشد.")
+    successful = sum(
+        1 for value in prices.values()
+        if value is not None
+    )
+
+    print(f"Received {successful} of {len(ASSETS)} prices.")
+
+    if successful == 0:
+        raise RuntimeError(
+            "هیچ قیمتی دریافت نشد؛ پیام ارسال نشد."
+        )
 
     message = build_message(prices)
+
     send_message(message)
 
-    print("پیام با موفقیت ارسال شد.")
+    print("Message sent successfully!")
 
 
 if __name__ == "__main__":
