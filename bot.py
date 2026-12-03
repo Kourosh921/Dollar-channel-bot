@@ -11,12 +11,9 @@ from zoneinfo import ZoneInfo
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 
-# Telegram settings
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 CHANNEL_ID = os.getenv("CHANNEL_ID", "@dollariran5")
 
-
-# ArzNab sources
 ASSETS = {
     "💵 دلار آزاد": {
         "url": "https://arznab.com/currency/usd",
@@ -60,7 +57,6 @@ ASSETS = {
     },
 }
 
-
 HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -70,50 +66,34 @@ HEADERS = {
 }
 
 
-def normalize_digits(value):
+def normalize_digits(text):
     persian = "۰۱۲۳۴۵۶۷۸۹"
     arabic = "٠١٢٣٤٥٦٧٨٩"
 
     for i, digit in enumerate(persian):
-        value = value.replace(digit, str(i))
+        text = text.replace(digit, str(i))
 
     for i, digit in enumerate(arabic):
-        value = value.replace(digit, str(i))
+        text = text.replace(digit, str(i))
 
-    return value
-
-
-def clean_text(value):
-    value = normalize_digits(value)
-
-    # Remove invisible direction characters
-    for char in ("\u200e", "\u200f", "\u2066",
-                 "\u2067", "\u2068", "\u2069"):
-        value = value.replace(char, "")
-
-    return value.strip()
+    return text
 
 
-def parse_price(line, expected_unit):
-    line = clean_text(line)
+def clean_text(text):
+    text = normalize_digits(text)
 
-    match = re.search(
-        r"([0-9][0-9٬,٫.]*)\s*(تومان|دلار)",
-        line
-    )
+    for char in (
+        "\u200e", "\u200f", "\u2066",
+        "\u2067", "\u2068", "\u2069"
+    ):
+        text = text.replace(char, "")
 
-    if not match:
-        return None
+    return text.strip()
 
-    found_unit = match.group(2)
 
-    if found_unit != expected_unit:
-        return None
-
-    number = match.group(1)
-
-    # Persian/Arabic thousands and decimal separators
-    number = number.replace("٬", "").replace(",", "")
+def parse_number(number):
+    number = number.replace("٬", "")
+    number = number.replace(",", "")
     number = number.replace("٫", ".")
 
     try:
@@ -122,42 +102,23 @@ def parse_price(line, expected_unit):
         return None
 
 
-def find_price(lines, expected_unit):
-    for index, line in enumerate(lines):
-        label = clean_text(line)
+def extract_price(text, expected_unit):
+    text = clean_text(text)
 
-        # Only accept the main price headings
-        valid_label = (
-            label == "قیمت"
-            or label.startswith("قیمت ·")
-            or label == "قیمت به دلار"
-            or label == "قیمت به تومان"
-        )
+    pattern = (
+        r"([0-9][0-9٬,٫.]*)"
+        r"\s*(تومان|دلار)"
+    )
 
-        if not valid_label:
-            continue
+    matches = re.findall(pattern, text)
 
-        # The price is normally on the next line
-        for next_index in range(index + 1, min(index + 5, len(lines))):
-            price = parse_price(lines[next_index], expected_unit)
+    # آخرین قیمت با واحد مورد انتظار را انتخاب می‌کنیم
+    for number, unit in reversed(matches):
+        if unit == expected_unit:
+            price = parse_number(number)
 
-            if price is not None:
-                return price, next_index
-
-    return None, None
-
-
-def find_change(lines, start_index):
-    for line in lines[start_index:start_index + 4]:
-        line = clean_text(line)
-
-        match = re.search(
-            r"([+\-−]?\s*\d+(?:[.,٫]\d+)?)\s*[%٪]",
-            line
-        )
-
-        if match:
-            return match.group(1).replace("−", "-").strip()
+            if price is not None and price > 0:
+                return price
 
     return None
 
@@ -173,34 +134,34 @@ def get_asset_price(name, config):
 
     soup = BeautifulSoup(response.text, "html.parser")
 
-    lines = [
-        clean_text(line)
-        for line in soup.get_text("\n", strip=True).splitlines()
-        if clean_text(line)
-    ]
+    title = ""
 
-    page_text = " ".join(lines)
+    if soup.title:
+        title = clean_text(soup.title.get_text(" ", strip=True))
 
-    stale = (
-        "ارتباط با منبع قیمت برقرار نیست" in page_text
+    page_text = clean_text(
+        soup.get_text(" ", strip=True)
     )
 
-    price, price_index = find_price(
-        lines,
-        config["unit"]
-    )
+    # ابتدا عنوان صفحه را بررسی می‌کنیم
+    price = extract_price(title, config["unit"])
+
+    # اگر در عنوان نبود، متن صفحه را بررسی می‌کنیم
+    if price is None:
+        price = extract_price(page_text, config["unit"])
 
     if price is None:
         raise ValueError(
-            f"قیمت اصلی پیدا نشد. "
-            f"عنوان صفحه: {soup.title.get_text(strip=True) if soup.title else 'نامشخص'}"
+            f"قیمت پیدا نشد | عنوان صفحه: {title}"
         )
 
-    change = find_change(lines, price_index + 1)
+    stale = (
+        "ارتباط با منبع قیمت برقرار نیست" in page_text
+        or "آخرین قیمت دریافت شده" in page_text
+    )
 
     return {
         "price": price,
-        "change": change,
         "unit": config["unit"],
         "stale": stale,
     }
@@ -241,9 +202,7 @@ def get_all_prices():
 
 
 def build_message(prices):
-    now = datetime.now(
-        ZoneInfo("Asia/Tehran")
-    )
+    now = datetime.now(ZoneInfo("Asia/Tehran"))
 
     jalali_now = jdatetime.datetime.fromgregorian(
         datetime=now
@@ -257,7 +216,7 @@ def build_message(prices):
         "━━━━━━━━━━━━━━━━",
     ]
 
-    has_stale_price = False
+    stale_found = False
 
     for name in ASSETS:
         item = prices.get(name)
@@ -269,15 +228,10 @@ def build_message(prices):
         price = format_price(item["price"])
         unit = item["unit"]
 
-        line = f"{name}: {price} {unit}"
-
-        if item["change"]:
-            line += f" ({item['change']}٪)"
-
-        lines.append(line)
+        lines.append(f"{name}: {price} {unit}")
 
         if item["stale"]:
-            has_stale_price = True
+            stale_found = True
 
     lines.extend([
         "━━━━━━━━━━━━━━━━",
@@ -286,10 +240,9 @@ def build_message(prices):
         "📡 منبع قیمت: ArzNab",
     ])
 
-    if has_stale_price:
+    if stale_found:
         lines.append(
-            "⚠️ توجه: ArzNab اعلام کرده ارتباط با منبع قیمت قطع است؛ "
-            "ممکن است بعضی نرخ‌ها آخرین قیمت ثبت‌شده باشند."
+            "⚠️ توجه: ممکن است بعضی قیمت‌ها آخرین نرخ ثبت‌شده باشند."
         )
 
     lines.append("📢 @dollariran5")
@@ -298,7 +251,10 @@ def build_message(prices):
 
 
 def send_message(message):
-    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
+    url = (
+        f"https://api.telegram.org/bot"
+        f"{BOT_TOKEN}/sendMessage"
+    )
 
     response = requests.post(
         url,
@@ -330,7 +286,9 @@ def main():
         if value is not None
     )
 
-    print(f"Received {successful} of {len(ASSETS)} prices.")
+    print(
+        f"Received {successful} of {len(ASSETS)} prices."
+    )
 
     if successful == 0:
         raise RuntimeError(
