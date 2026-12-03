@@ -3,7 +3,9 @@ name: Nabz Dollar Bot
 
 on:
   schedule:
-    - cron: "*/5 * * * *"
+    
+  - cron: "0 */4 * * *"
+  
   workflow_dispatch:
 
 permissions:
