@@ -143,14 +143,6 @@ def get_asset_price(name, config):
         soup.get_text(" ", strip=True)
     )
 
-    # ArzNab may keep showing a cached quote while its upstream source is disconnected.
-    # Never publish that cached value as a live market price.
-    stale_markers = (
-        "ارتباط با منبع قیمت برقرار نیست",
-    )
-    if any(marker in page_text for marker in stale_markers):
-        raise ValueError("منبع قیمت ArzNab قطع یا نرخ صفحه احتمالاً ذخیره‌شده است؛ این قیمت منتشر نمی‌شود.")
-
     # ابتدا عنوان صفحه را بررسی می‌کنیم
     price = extract_price(title, config["unit"])
 
@@ -163,10 +155,15 @@ def get_asset_price(name, config):
             f"قیمت پیدا نشد | عنوان صفحه: {title}"
         )
 
+    stale = (
+        "ارتباط با منبع قیمت برقرار نیست" in page_text
+        or "آخرین قیمت دریافت شده" in page_text
+    )
+
     return {
         "price": price,
         "unit": config["unit"],
-        "stale": False,
+        "stale": stale,
     }
 
 
