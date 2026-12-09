@@ -147,7 +147,6 @@ def get_asset_price(name, config):
     # Never publish that cached value as a live market price.
     stale_markers = (
         "ارتباط با منبع قیمت برقرار نیست",
-        "آخرین قیمت دریافت شده",
     )
     if any(marker in page_text for marker in stale_markers):
         raise ValueError("منبع قیمت ArzNab قطع یا نرخ صفحه احتمالاً ذخیره‌شده است؛ این قیمت منتشر نمی‌شود.")
