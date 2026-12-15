@@ -1,4 +1,3 @@
-
 name: Nabz Dollar Bot
 
 on:
@@ -16,21 +15,36 @@ concurrency:
 jobs:
   send-prices:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 8
 
     steps:
       - uses: actions/checkout@v4
+
+      - name: Start TGJU API
+        run: |
+          docker pull ghcr.io/amiranmanesh/tgju-api-go:latest
+          docker run -d --name tgju-api -p 8080:8080 ghcr.io/amiranmanesh/tgju-api-go:latest
+          for i in {1..30}; do
+            if curl -fsS http://127.0.0.1:8080/readyz >/dev/null; then
+              echo "TGJU API is ready"
+              exit 0
+            fi
+            sleep 2
+          done
+          docker logs tgju-api
+          echo "TGJU API did not become ready"
+          exit 1
 
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
       - name: Install libraries
-        run: |
-          pip install requests jdatetime beautifulsoup4
+        run: pip install requests jdatetime
 
       - name: Run bot
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           CHANNEL_ID: "@dollariran5"
+          TGJU_API_BASE: "http://127.0.0.1:8080"
         run: python bot.py
