@@ -152,6 +152,8 @@ def get_news():
 
                 if published < cutoff or published > now + timedelta(hours=1):
                     continue
+                if guid in articles_by_id:
+                    continue
 
                 title = original_title
                 if source and title.endswith(" - " + source):
