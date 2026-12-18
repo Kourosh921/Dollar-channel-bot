@@ -132,7 +132,7 @@ def send_news(articles):
         f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
         data={
             "chat_id": CHANNEL_ID,
-            "text": "\n".join(lines),
+            "text": chr(10).join(lines),
             "disable_web_page_preview": True,
         },
         timeout=TIMEOUT,
@@ -162,7 +162,7 @@ def main():
     state["sent"] = (state.get("sent", []) + [a["id"] for a in fresh])[-MAX_HISTORY:]
     with open(STATE_FILE, "w", encoding="utf-8") as file:
         json.dump(state, file, ensure_ascii=False, indent=2)
-        file.write("\\n")
+        file.write(chr(10))
     print("Published five fresh market news items successfully.")
 
 
