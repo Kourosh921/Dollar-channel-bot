@@ -31,7 +31,7 @@ SEARCH_QUERIES = [
 
 def clean_text(value):
     value = re.sub(r"<[^>]+>", "", value or "")
-    return re.sub(r"\\s+", " ", value).strip()
+    return re.sub(r"\s+", " ", value).strip()
 
 
 def load_state():
@@ -132,7 +132,7 @@ def send_news(articles):
         f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
         data={
             "chat_id": CHANNEL_ID,
-            "text": "\\n".join(lines),
+            "text": "\n".join(lines),
             "disable_web_page_preview": True,
         },
         timeout=TIMEOUT,
