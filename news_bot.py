@@ -2,6 +2,7 @@ import json
 import os
 import re
 import sys
+import time
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
@@ -13,20 +14,44 @@ BOT_TOKEN = os.environ["BOT_TOKEN"]
 CHANNEL_ID = os.getenv("CHANNEL_ID", "@dollariran5")
 STATE_FILE = "news_state.json"
 RSS_URL = "https://news.google.com/rss/search"
+TRANSLATE_URL = "https://translate.googleapis.com/translate_a/single"
 TIMEOUT = 25
-MAX_AGE_HOURS = 168
-MAX_HISTORY = 500
+MAX_AGE_HOURS = 72
+MAX_HISTORY = 700
+TEHRAN = timezone(timedelta(hours=3, minutes=30))
 
-# Separate searches are more reliable than one long OR expression.
-SEARCH_QUERIES = [
-    "قیمت دلار ایران",
-    "قیمت طلا و سکه ایران",
-    "بیت کوین و ارز دیجیتال",
-    "بازار ارز ایران",
-    "اقتصاد ایران",
-    "بازارهای جهانی اقتصاد",
-    "قیمت تتر",
-]
+# Each category is searched in Persian and English. International sources are welcome.
+CATEGORIES = {
+    "اقتصاد و بازار": [
+        "قیمت دلار طلا بیت کوین بازارهای جهانی",
+        "global markets currency gold bitcoin prices",
+        "world economy inflation central bank markets",
+    ],
+    "فناوری و هوش مصنوعی": [
+        "فناوری هوش مصنوعی شرکت های تکنولوژی",
+        "artificial intelligence technology companies latest",
+        "science technology innovation cybersecurity",
+    ],
+    "علم و فضا": [
+        "علم فضا ناسا کشفیات علمی",
+        "space NASA astronomy scientific discovery",
+        "science research breakthrough space exploration",
+    ],
+    "جهان و جامعه": [
+        "مهمترین اخبار جهان جامعه بین الملل",
+        "world news international society latest developments",
+        "global politics diplomacy environment society",
+    ],
+    "ورزش و فرهنگ": [
+        "ورزش فوتبال سینما فرهنگ جهان",
+        "world sports football major events",
+        "film culture entertainment international news",
+    ],
+}
+
+BLOCKED_SOURCES = {"newscord"}
+PERSIAN_RE = re.compile(r"[آ-ی]")
+LATIN_RE = re.compile(r"[A-Za-z]")
 
 
 def clean_text(value):
@@ -38,9 +63,43 @@ def load_state():
     try:
         with open(STATE_FILE, "r", encoding="utf-8") as file:
             data = json.load(file)
-            return data if isinstance(data, dict) else {"sent": []}
+            if isinstance(data, dict) and isinstance(data.get("sent", []), list):
+                return data
     except FileNotFoundError:
-        return {"sent": []}
+        pass
+    return {"sent": []}
+
+
+def translate_to_persian(title):
+    """Translate non-Persian headlines; never silently publish an English title."""
+    if not LATIN_RE.search(title) or len(PERSIAN_RE.findall(title)) >= 8:
+        return title
+
+    for attempt in range(2):
+        try:
+            response = requests.get(
+                TRANSLATE_URL,
+                params={
+                    "client": "gtx",
+                    "sl": "auto",
+                    "tl": "fa",
+                    "dt": "t",
+                    "q": title,
+                },
+                headers={"User-Agent": "Mozilla/5.0 NabzDollarNewsBot/3.0"},
+                timeout=TIMEOUT,
+            )
+            response.raise_for_status()
+            payload = response.json()
+            translated = "".join(
+                part[0] for part in payload[0] if part and part[0]
+            ).strip()
+            if translated and PERSIAN_RE.search(translated):
+                return translated
+        except (requests.RequestException, ValueError, TypeError, IndexError) as exc:
+            print(f"Translation attempt {attempt + 1} failed: {exc}")
+            time.sleep(1)
+    return None
 
 
 def get_news():
@@ -48,83 +107,130 @@ def get_news():
     cutoff = now - timedelta(hours=MAX_AGE_HOURS)
     articles_by_id = {}
 
-    for query in SEARCH_QUERIES:
-        try:
-            response = requests.get(
-                RSS_URL,
-                params={
-                    "q": f"{query} when:7d",
-                    "hl": "fa",
-                    "gl": "IR",
-                    "ceid": "IR:fa",
-                },
-                headers={"User-Agent": "Mozilla/5.0 NabzDollarNewsBot/2.0"},
-                timeout=TIMEOUT,
-            )
-            response.raise_for_status()
-            root = ET.fromstring(response.content)
-        except (requests.RequestException, ET.ParseError) as exc:
-            print(f"RSS search failed for {query!r}: {exc}")
-            continue
-
-        for item in root.findall("./channel/item"):
-            title = clean_text(item.findtext("title"))
-            link = (item.findtext("link") or "").strip()
-            guid = (item.findtext("guid") or link).strip()
-            source_node = item.find("source")
-            source = clean_text(source_node.text if source_node is not None else "")
-            date_text = item.findtext("pubDate")
-
-            if not title or not link or not guid or guid in articles_by_id:
-                continue
-
+    for category, queries in CATEGORIES.items():
+        for query in queries:
             try:
-                published = parsedate_to_datetime(date_text)
-                if published.tzinfo is None:
-                    published = published.replace(tzinfo=timezone.utc)
-                published = published.astimezone(timezone.utc)
-            except (TypeError, ValueError):
+                response = requests.get(
+                    RSS_URL,
+                    params={
+                        "q": f"{query} when:3d",
+                        "hl": "fa",
+                        "gl": "IR",
+                        "ceid": "IR:fa",
+                    },
+                    headers={"User-Agent": "Mozilla/5.0 NabzDollarNewsBot/3.0"},
+                    timeout=TIMEOUT,
+                )
+                response.raise_for_status()
+                root = ET.fromstring(response.content)
+            except (requests.RequestException, ET.ParseError) as exc:
+                print(f"RSS search failed for {query!r}: {exc}")
                 continue
 
-            if published < cutoff or published > now + timedelta(hours=1):
-                continue
+            for item in root.findall("./channel/item"):
+                original_title = clean_text(item.findtext("title"))
+                link = (item.findtext("link") or "").strip()
+                guid = (item.findtext("guid") or link).strip()
+                source_node = item.find("source")
+                source = clean_text(
+                    source_node.text if source_node is not None else ""
+                )
+                date_text = item.findtext("pubDate")
 
-            host = urlparse(link).netloc.removeprefix("www.")
-            articles_by_id[guid] = {
-                "title": title,
-                "link": link,
-                "source": source or host or "Google News",
-                "published": published,
-                "id": guid,
-            }
+                if not original_title or not link or not guid:
+                    continue
+                if source.casefold() in BLOCKED_SOURCES:
+                    continue
+
+                try:
+                    published = parsedate_to_datetime(date_text)
+                    if published.tzinfo is None:
+                        published = published.replace(tzinfo=timezone.utc)
+                    published = published.astimezone(timezone.utc)
+                except (TypeError, ValueError):
+                    continue
+
+                if published < cutoff or published > now + timedelta(hours=1):
+                    continue
+
+                title = original_title
+                if source and title.endswith(" - " + source):
+                    title = title[: -(len(source) + 3)].strip()
+
+                title_fa = translate_to_persian(title)
+                if not title_fa:
+                    print(f"Skipped untranslated headline: {title}")
+                    continue
+
+                host = urlparse(link).netloc.removeprefix("www.")
+                article = {
+                    "title": title_fa,
+                    "source": source or host or "Google News",
+                    "link": link,
+                    "published": published,
+                    "id": guid,
+                    "category": category,
+                }
+                previous = articles_by_id.get(guid)
+                if previous is None or published > previous["published"]:
+                    articles_by_id[guid] = article
 
     articles = list(articles_by_id.values())
-    articles.sort(key=lambda article: article["published"], reverse=True)
-    print(f"Collected {len(articles)} recent articles from {len(SEARCH_QUERIES)} searches.")
+    articles.sort(key=lambda item: item["published"], reverse=True)
+    print(f"Collected {len(articles)} recent Persian headlines.")
     return articles
 
 
+def choose_five(articles, sent_ids):
+    available = [item for item in articles if item["id"] not in sent_ids]
+    selected = []
+    used_ids = set()
+
+    # First try to represent all five editorial categories.
+    for category in CATEGORIES:
+        match = next(
+            (item for item in available
+             if item["category"] == category and item["id"] not in used_ids),
+            None,
+        )
+        if match:
+            selected.append(match)
+            used_ids.add(match["id"])
+
+    # If a category has no fresh item, fill remaining places with the newest
+    # eligible stories from any category.
+    for item in available:
+        if len(selected) == 5:
+            break
+        if item["id"] not in used_ids:
+            selected.append(item)
+            used_ids.add(item["id"])
+
+    return selected[:5]
+
+
 def send_news(articles):
-    now = datetime.now(timezone.utc).astimezone(
-        timezone(timedelta(hours=3, minutes=30))
-    )
+    now = datetime.now(TEHRAN)
     lines = [
-        "📰 ۵ خبر مهم بازار | نبض دلار",
+        "🌍 ۵ خبر مهم روز | نبض دلار",
         "━━━━━━━━━━━━━━━━",
     ]
+
     for index, article in enumerate(articles, 1):
         title = article["title"]
-        if len(title) > 240:
-            title = title[:237].rstrip() + "..."
+        if len(title) > 260:
+            title = title[:257].rstrip() + "..."
         lines.extend([
             f"{index}. {title}",
-            f"منبع: {article['source']}",
+            f"🏷 دسته: {article['category']}",
+            f"📰 منبع: {article['source']}",
             article["link"],
             "",
         ])
+
     lines.extend([
         "━━━━━━━━━━━━━━━━",
-        f"🕒 زمان انتشار: {now.strftime('%Y/%m/%d - %H:%M')} تهران",
+        f"🕒 {now.strftime('%Y/%m/%d - %H:%M')} به وقت تهران",
         "📢 @dollariran5",
     ])
 
@@ -146,24 +252,24 @@ def send_news(articles):
 def main():
     state = load_state()
     sent_ids = set(state.get("sent", []))
-    all_articles = get_news()
-    fresh = [
-        article for article in all_articles
-        if article["id"] not in sent_ids
-    ][:5]
+    articles = get_news()
+    selected = choose_five(articles, sent_ids)
 
-    if len(fresh) < 5:
+    if len(selected) < 5:
         raise RuntimeError(
-            f"Only {len(fresh)} new recent articles found after "
-            f"{len(SEARCH_QUERIES)} searches; nothing was posted."
+            f"Only {len(selected)} fresh Persian stories found in the last "
+            f"{MAX_AGE_HOURS} hours. Nothing was posted to avoid repeats "
+            "or incomplete news roundups."
         )
 
-    send_news(fresh)
-    state["sent"] = (state.get("sent", []) + [a["id"] for a in fresh])[-MAX_HISTORY:]
+    send_news(selected)
+    state["sent"] = (
+        state.get("sent", []) + [item["id"] for item in selected]
+    )[-MAX_HISTORY:]
     with open(STATE_FILE, "w", encoding="utf-8") as file:
         json.dump(state, file, ensure_ascii=False, indent=2)
         file.write(chr(10))
-    print("Published five fresh market news items successfully.")
+    print("Published five Persian news items successfully.")
 
 
 if __name__ == "__main__":
